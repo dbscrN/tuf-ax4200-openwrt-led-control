@@ -1,0 +1,168 @@
+#!/bin/sh /etc/rc.common
+# ledctl: LED control for ASUS TUF-AX4200 on OpenWrt.
+# Settings: /etc/config/ledctl
+#
+# Regular LEDs are written as 'ledctl_*' sections into /etc/config/system and
+# applied by /etc/init.d/led, so the "running" state of the power LED set by
+# /etc/init.d/done does not override them.
+#
+# LAN port LEDs are not exposed in /sys/class/leds. They are switched through
+# the MT7531 LED register (MMD 0x1f, reg 0x21) with mdio from mdio-tools:
+#   0x8009 - on (switch default, also used by ASUS stock firmware)
+#   0x0008 - off
+
+START=99
+USE_PROCD=1
+
+LAN_ON=0x8009
+LAN_OFF=0x0008
+
+add_led() {
+	local cfg="$1" sysfs mode dev netdev_mode sec
+	config_get sysfs "$cfg" sysfs
+	config_get mode "$cfg" mode default
+	config_get dev "$cfg" dev
+	config_get netdev_mode "$cfg" netdev_mode "link tx rx"
+	[ -n "$sysfs" ] || return 0
+	[ "$mode" = default ] && return 0
+	if [ ! -e "/sys/class/leds/$sysfs" ]; then
+		logger -t ledctl "LED '$sysfs' ($cfg) not found, skipped"
+		return 0
+	fi
+
+	sec="ledctl_$cfg"
+	uci set "system.$sec=led"
+	uci set "system.$sec.name=ledctl $cfg"
+	uci set "system.$sec.sysfs=$sysfs"
+	case "$mode" in
+	off)
+		uci set "system.$sec.trigger=none"
+		uci set "system.$sec.default=0"
+		;;
+	on)
+		uci set "system.$sec.trigger=default-on"
+		uci set "system.$sec.default=1"
+		;;
+	netdev)
+		uci set "system.$sec.trigger=netdev"
+		uci set "system.$sec.dev=$dev"
+		uci set "system.$sec.mode=$netdev_mode"
+		;;
+	*)
+		uci set "system.$sec.trigger=$mode"
+		;;
+	esac
+}
+
+apply_leds() {
+	local sec
+	for sec in $(uci -q show system | sed -n 's/^system\.\(ledctl_[^=]*\)=led$/\1/p'); do
+		uci delete "system.$sec"
+	done
+	config_foreach add_led led
+	uci commit system
+	/etc/init.d/led restart >/dev/null 2>&1
+}
+
+start_lan() {
+	local mode hold bus
+	config_get mode lan mode flash
+	config_get hold lan hold 30
+	config_get bus lan bus mt7530-0
+
+	if ! command -v mdio >/dev/null 2>&1; then
+		logger -t ledctl "mdio not found (install mdio-tools), LAN LEDs left as is"
+		return 0
+	fi
+	if [ ! -e "/sys/class/mdio_bus/$bus" ]; then
+		logger -t ledctl "MDIO bus '$bus' not found, LAN LEDs left as is"
+		return 0
+	fi
+
+	case "$mode" in
+	on)
+		hold=-1
+		;;
+	off)
+		hold=0
+		;;
+	flash)
+		;;
+	*)
+		logger -t ledctl "unknown LAN mode '$mode', LAN LEDs left as is"
+		return 0
+		;;
+	esac
+
+	# watcher, hold > 0: LAN LEDs on for $hold seconds after start and on
+	# link up, off the rest of the time; hold = 0: always off; hold = -1:
+	# always on. The switch driver may change the register on its own, so
+	# the wanted state is re-checked every 5 seconds.
+	procd_open_instance lan
+	procd_set_param command /bin/sh -c '
+		HOLD=$1; BUS=$2; ON=$3; OFF=$4
+		PORTS=$(ls /sys/class/net | grep -E "^lan[0-9]+$" | sort)
+		now() { cut -d. -f1 /proc/uptime; }
+		led() { mdio "$BUS" mmd 0:31 0x21 "$1" >/dev/null 2>&1; }
+		state() { for p in $PORTS; do printf %s "$(cat /sys/class/net/$p/carrier 2>/dev/null || echo 0)"; done; }
+
+		if [ "$HOLD" -lt 0 ]; then
+			led $ON
+			while sleep 5; do
+				[ "$(mdio "$BUS" mmd 0:31 0x21 2>/dev/null)" = "$ON" ] || led $ON
+			done
+		fi
+
+		if [ "$HOLD" -gt 0 ]; then
+			led $ON; lit=1; until=$(( $(now) + HOLD ))
+			logger -t ledctl "LAN LEDs on for ${HOLD}s"
+		else
+			led $OFF; lit=0; until=0
+		fi
+		prev=$(state); tick=0
+
+		while sleep 1; do
+			cur=$(state); t=$(now)
+			if [ "$HOLD" -gt 0 ]; then
+				i=1
+				for p in $PORTS; do
+					c=$(echo "$cur" | cut -c$i); o=$(echo "$prev" | cut -c$i)
+					if [ "$c" = 1 ] && [ "$o" != 1 ]; then
+						led $ON; lit=1; until=$(( t + HOLD ))
+						logger -t ledctl "$p link up, LAN LEDs on for ${HOLD}s"
+					fi
+					i=$((i + 1))
+				done
+			fi
+			prev=$cur
+
+			if [ $lit = 1 ] && [ $t -ge $until ]; then
+				led $OFF; lit=0
+			fi
+
+			tick=$(( (tick + 1) % 5 ))
+			if [ $lit = 0 ] && [ $tick = 0 ] && \
+			   [ "$(mdio "$BUS" mmd 0:31 0x21 2>/dev/null)" != "$OFF" ]; then
+				led $OFF
+			fi
+		done' ledctl "$hold" "$bus" "$LAN_ON" "$LAN_OFF"
+	procd_set_param respawn
+	procd_close_instance
+}
+
+start_service() {
+	config_load ledctl
+	apply_leds
+	start_lan
+}
+
+stop_service() {
+	local bus
+	config_load ledctl
+	config_get bus lan bus mt7530-0
+	command -v mdio >/dev/null 2>&1 && mdio "$bus" mmd 0:31 0x21 $LAN_ON >/dev/null 2>&1
+}
+
+service_triggers() {
+	procd_add_reload_trigger ledctl
+}
